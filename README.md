@@ -15,7 +15,7 @@ No cloud. No uploads. Fully offline.
 - Apple Silicon (MPS) support  
 
 ### Smart Fallback
-- Automatically switches to OpenCV **FSRCNN**  
+- Automatically switches to OpenCV **FSRCNN** when no GPU (or no PyTorch) is available  
 - Works on CPU-only systems without configuration  
 
 ### 1080p → 4K Pipeline
@@ -23,12 +23,13 @@ No cloud. No uploads. Fully offline.
 - High-quality **Lanczos interpolation** for 4K delivery  
 
 ### Aspect Ratio Handling
-- Automatic **4:3 → 16:9** correction  
+- Automatic **4:3 → 16:9** pillarboxing (and letterboxing for wider sources)  
+- Anamorphic sources (e.g. DVD 720x480) are shown at their correct display aspect  
 - Smart padding (no stretching or cropping)  
 
 ### Audio Preservation
-- Extracts original audio  
-- Lossless remux into upscaled video  
+- Original audio stream is copied bit-for-bit into the upscaled video  
+- Frames are decoded and encoded through FFmpeg, so frame rate and A/V sync are preserved exactly  
 
 ### Local & Offline
 - No uploads  
@@ -57,7 +58,7 @@ No cloud. No uploads. Fully offline.
 ## 🚀 Getting Started
 
 ### Prerequisites
-- **Python 3.8+**  
+- **Python 3.9+**  
 - **FFmpeg** (must be available in PATH)  
 
 ---
@@ -92,47 +93,75 @@ Ensure `ffmpeg` is added to PATH.
    pip install -r requirements.txt
    ```
 
+   CPU-only machines can skip the PyTorch lines in `requirements.txt`; the script
+   falls back to FSRCNN automatically when PyTorch is not installed.
+
 3. **Download model weights**
 
-   **AI Upscaling (Recommended)**  
-   Place one of the following files in the project root:
-   - `RealESRGAN_x4plus.pth`
-   - `RealESRGAN_x4.pth`
+   **AI Upscaling (GPU, recommended)**  
+   Place either file in the project root (or in `weights/`), or point to it with `--weights`:
+   - [`RealESRGAN_x4plus.pth`](https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth) (official)
+   - `RealESRGAN_x4.pth` (ai-forever re-upload)
 
    **CPU Fallback**  
-   Place this file in the `models/` directory:
-   - `FSRCNN_x3.pb`
+   ```bash
+   curl -L -o models/FSRCNN_x3.pb https://github.com/Saafke/FSRCNN_Tensorflow/raw/master/models/FSRCNN_x3.pb
+   ```
 
 ---
 
 ## 🛠 Usage
-Rename your input video to match the default name OR update the `INPUT_VIDEO` variable in the script.
 
 ```bash
-python upscale_video.py
+# 1080p master + 4K delivery, next to the input file
+python upscale_video.py my_video.mp4
+
+# Choose output paths
+python upscale_video.py my_video.mp4 -o master_1080p.mp4 --output-4k delivery_4k.mp4
+
+# 1080p only
+python upscale_video.py my_video.mp4 --no-4k
+
+# Only the Lanczos 4K step, from an existing 1080p file
+python upscale_video.py master_1080p.mp4 --only-4k -o delivery_4k.mp4
+
+# Force a backend, tune the encoder
+python upscale_video.py my_video.mp4 --device cpu --crf 20 --preset slow
 ```
 
+Run `python upscale_video.py --help` for all options.
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `-o, --output` | `<input>_1080p.mp4` | 1080p output path (4K path when using `--only-4k`) |
+| `--output-4k` | `<input>_4k.mp4` | 4K output path |
+| `--no-4k` | off | Skip the 4K delivery file |
+| `--only-4k` | off | Skip AI upscaling; Lanczos-scale the input to 4K |
+| `--device` | `auto` | `auto`, `cuda`, `mps` (Real-ESRGAN) or `cpu` (FSRCNN) |
+| `--weights` | auto-detect | Real-ESRGAN `.pth` file |
+| `--fsrcnn-model` | `models/FSRCNN_x3.pb` | FSRCNN model for the CPU path |
+| `--crf` | `18` | x264 quality (lower = better, larger file) |
+| `--preset` | `medium` | x264 speed preset |
+
 ### Output
-- AI-enhanced 1080p video
-- High-quality 4K video
-- Original audio preserved
+- AI-enhanced 1080p master (H.264, `yuv420p`, original audio copied)
+- 4K delivery file (Lanczos upscale of the master)
+- Exact source frame rate and frame count preserved
 
 ---
 
 ## 📚 Python Dependencies
-- `torch`
-- `opencv-python`
-- `ffmpeg-python`
-- `numpy`
-- `tqdm`
-- `realesrgan`
-- `ai-forever Real-ESRGAN`
+- `numpy`, `ffmpeg-python`, `tqdm`, `Pillow`
+- `opencv-contrib-python` (the *contrib* build is required for FSRCNN; do not install plain `opencv-python` alongside it)
+- `torch`, `torchvision` (GPU path only)
+- [`ai-forever/Real-ESRGAN`](https://github.com/ai-forever/Real-ESRGAN) with `huggingface-hub<0.26` (GPU path only)
 
 ---
 
 ## ⚙️ Processing Notes
-- GPU acceleration is auto-detected at runtime
-- FSRCNN fallback is used automatically if GPU is unavailable
+- GPU acceleration is auto-detected at runtime (`--device` overrides it)
+- FSRCNN fallback is used automatically if no GPU or no PyTorch is available
+- Sources already at 1080p or higher are better served by `--only-4k`
 - Optimized for long-form and archival video processing
 
 ### Suitable for
