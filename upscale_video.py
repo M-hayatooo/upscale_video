@@ -137,7 +137,9 @@ class Upscaler:
 
 
 class RealESRGANUpscaler(Upscaler):
-    """Real-ESRGAN (RRDBNet, see rrdbnet.py), run entirely on the GPU.
+    """Real-ESRGAN-style super-resolution on the GPU: RRDBNet (rrdbnet.py, e.g.
+    RealESRGAN_x4plus) or SRVGGNetCompact (srvgg.py, e.g. Ani4K v2 Compact), picked
+    from the weights.
 
     Unlike the patch-based predict() helper of ai-forever/Real-ESRGAN (numpy
     patches, a float32 4x image copied back to the CPU, PIL conversions), the
@@ -162,21 +164,18 @@ class RealESRGANUpscaler(Upscaler):
         import torch
         import torch.nn.functional as F
 
-        from rrdbnet import RRDBNet
-
         self.torch, self.F = torch, F
         self.device = torch.device(device)
         self.dtype = torch.float16 if half and device in ("cuda", "mps") else torch.float32
-        state = torch.load(str(weights), map_location="cpu")
+        # weights_only: third-party .pth files are pickles; only load tensors.
+        state = torch.load(str(weights), map_location="cpu", weights_only=True)
         for key in ("params", "params_ema"):  # same lookup order as the wrapper
             if key in state:
                 state = state[key]
                 break
-        self.scale = _realesrgan_scale(state)
-        # Pixel unshuffle requires even tile dimensions for x2 weights.
-        self.tile = tile + tile % 2 if tile > 0 and self.scale == 2 else tile
-        model = RRDBNet(num_in_ch=3, num_out_ch=3, num_feat=64, num_block=23, num_grow_ch=32, scale=self.scale)
-        model.load_state_dict(state, strict=True)
+        model, self.scale, arch, self.input_multiple = _build_network(state)
+        # Tiles must also be multiples of the input multiple (pixel unshuffle).
+        self.tile = -(-tile // self.input_multiple) * self.input_multiple if tile > 0 else tile
         self.eager_model = model.eval().to(self.device, dtype=self.dtype, memory_format=torch.channels_last)
         self.model = self.eager_model
         self.compiled = False
@@ -194,7 +193,7 @@ class RealESRGANUpscaler(Upscaler):
 
         precision = "fp16" if self.dtype == torch.float16 else "fp32"
         compiled = ", compiled" if self.compiled else ""
-        self.name = f"Real-ESRGAN x{self.scale} on {device} {precision}{compiled} ({weights.name})"
+        self.name = f"{arch} x{self.scale} on {device} {precision}{compiled} ({weights.name})"
 
     def process(
         self, frame_bgr: np.ndarray, sizes: tuple[tuple[int, int], ...], sar: Fraction
@@ -227,11 +226,13 @@ class RealESRGANUpscaler(Upscaler):
         return out[0].flip(0).permute(1, 2, 0).contiguous()
 
     def _infer(self, x):
-        # x2 models pixel-unshuffle their input, so it needs even dimensions.
+        # RRDBNet x2/x1 pixel-unshuffle their input, so it needs dimensions that
+        # are multiples of 2/4.
         h, w = x.shape[-2:]
-        odd_h, odd_w = (h % 2, w % 2) if self.scale == 2 else (0, 0)
-        if odd_h or odd_w:
-            x = self.F.pad(x, (0, odd_w, 0, odd_h), mode="replicate")
+        m = self.input_multiple
+        pad_h, pad_w = -h % m, -w % m
+        if pad_h or pad_w:
+            x = self.F.pad(x, (0, pad_w, 0, pad_h), mode="replicate")
             return self._infer_even(x)[..., : h * self.scale, : w * self.scale]
         return self._infer_even(x)
 
@@ -278,13 +279,31 @@ class RealESRGANUpscaler(Upscaler):
         return out
 
 
-def _realesrgan_scale(state: dict) -> int:
-    """Infer the RRDBNet scale from its weights: x2 models pixel-unshuffle the input
-    into 12 channels, x4/x8 take 3; x8 has an extra upsampling conv."""
-    in_ch = state["conv_first.weight"].shape[1]
-    if in_ch == 12:
-        return 2
-    return 8 if "conv_up3.weight" in state else 4
+def _build_network(state: dict):
+    """Pick the architecture from the weights and load them.
+
+    Returns (model, scale, label, input_multiple), where input_multiple is the
+    factor the input height and width must be divisible by.
+    """
+    if "conv_first.weight" in state:  # RRDBNet (Real-ESRGAN x4plus / x2plus)
+        from rrdbnet import RRDBNet
+
+        # x2 / x1 models pixel-unshuffle the input into 12 / 48 channels;
+        # x4 / x8 take 3, and x8 has an extra upsampling conv.
+        in_ch = state["conv_first.weight"].shape[1]
+        scale = {12: 2, 48: 1}.get(in_ch) or (8 if "conv_up3.weight" in state else 4)
+        model = RRDBNet(num_in_ch=3, num_out_ch=3, num_feat=64, num_block=23, num_grow_ch=32, scale=scale)
+        label, multiple = "Real-ESRGAN", {2: 2, 1: 4}.get(scale, 1)
+    elif "body.0.weight" in state:  # SRVGGNetCompact (realesr-*v3, Ani4K v2 Compact, ...)
+        from srvgg import SRVGGNetCompact, compact_config
+
+        config = compact_config(state)
+        model = SRVGGNetCompact(**config)
+        scale, label, multiple = config["upscale"], "Compact", 1
+    else:
+        raise SystemExit("Unrecognised weights: expected an RRDBNet or SRVGGNetCompact state dict.")
+    model.load_state_dict(state, strict=True)
+    return model, scale, label, multiple
 
 
 class FSRCNNUpscaler(Upscaler):
@@ -654,7 +673,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--device", choices=("auto", "cuda", "mps", "cpu"), default="auto",
         help="cuda/mps run Real-ESRGAN; cpu runs OpenCV FSRCNN",
     )
-    parser.add_argument("--weights", type=Path, default=None, help="Real-ESRGAN .pth file (default: search project root and weights/)")
+    parser.add_argument(
+        "--weights", type=Path, default=None,
+        help="RRDBNet (Real-ESRGAN) or SRVGGNetCompact .pth file; architecture and scale are "
+             "detected from the weights (default: search project root and weights/)",
+    )
     parser.add_argument("--fsrcnn-model", type=Path, default=Path(DEFAULT_FSRCNN), help="FSRCNN .pb file for the CPU path")
     parser.add_argument(
         "--tile", type=int, default=0,

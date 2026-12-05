@@ -15,7 +15,7 @@ This repository is a performance-focused fork of
 ### AI Upscaling
 - Real-ESRGAN (RRDBNet) for high-quality AI enhancement  
 - NVIDIA CUDA and Apple Silicon (MPS) support  
-- x2, x4 and x8 Real-ESRGAN weights are detected automatically  
+- RRDBNet (Real-ESRGAN x2/x4/x8) and SRVGGNetCompact weights (e.g. Ani4K v2 Compact) are detected automatically  
 
 ### Fast GPU Pipeline
 - The whole frame is inferred at once in **fp16** on the GPU (falls back to tiles if GPU memory runs out)  
@@ -111,6 +111,9 @@ Ensure `ffmpeg` is added to PATH.
    - [`RealESRGAN_x4plus.pth`](https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth) (official, found automatically)
    - `RealESRGAN_x4.pth` (ai-forever re-upload, found automatically)
    - [`RealESRGAN_x2plus.pth`](https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.1/RealESRGAN_x2plus.pth) (faster; pass it with `--weights`)
+   - [`2x_Ani4Kv2_G6i2_Compact_107500.pth`](https://github.com/Sirosky/Upscale-Hub/releases/download/Ani4K-v2/2x_Ani4Kv2_G6i2_Compact_107500.pth)
+     (Ani4K v2 Compact by Sirosky; trained for anime, very fast; pass it with `--weights`).
+     **License: CC BY-NC 4.0, non-commercial use only.**
 
    **CPU Fallback**  
    ```bash
@@ -137,6 +140,9 @@ python upscale_video.py my_video.mp4 --direct-4k
 # Faster x2 model (about 1/4 of the x4 compute; enough for 720p+ sources)
 python upscale_video.py my_video.mp4 --weights weights/RealESRGAN_x2plus.pth
 
+# Anime: Ani4K v2 Compact (2x), then straight to 4K
+python upscale_video.py my_anime.mp4 --weights weights/2x_Ani4Kv2_G6i2_Compact_107500.pth --direct-4k
+
 # Only the Lanczos 4K step, from an existing 1080p file
 python upscale_video.py master_1080p.mp4 --only-4k -o delivery_4k.mp4
 
@@ -154,7 +160,7 @@ Run `python upscale_video.py --help` for all options.
 | `--direct-4k` | off | Resize the AI output straight to 4K on the GPU instead of Lanczos-upscaling the 1080p frames (keeps more detail with x4 weights; AI artifacts are more visible too) |
 | `--only-4k` | off | Skip AI upscaling; Lanczos-scale the input to 4K |
 | `--device` | `auto` | `auto`, `cuda`, `mps` (Real-ESRGAN) or `cpu` (FSRCNN) |
-| `--weights` | auto-detect | Real-ESRGAN `.pth` file (x2 / x4 / x8 detected from the weights) |
+| `--weights` | auto-detect | RRDBNet (Real-ESRGAN) or SRVGGNetCompact `.pth` file; architecture and scale are detected from the weights |
 | `--fsrcnn-model` | `models/FSRCNN_x3.pb` | FSRCNN model for the CPU path |
 | `--tile` | `0` | Tile size in source pixels; `0` = whole frame (auto-falls back to 512px tiles on GPU out-of-memory) |
 | `--fp32` | off | Run Real-ESRGAN in fp32 instead of fp16 (slower) |
@@ -182,7 +188,8 @@ separate Real-ESRGAN package or `huggingface-hub` pin is required.
 ## ⚙️ Processing Notes
 - GPU acceleration is auto-detected at runtime (`--device` overrides it)
 - FSRCNN fallback is used automatically if no GPU or no PyTorch is available
-- The model accounts for ~99% of the per-frame time; the x2 weights are the easiest way to go faster
+- With RRDBNet the model accounts for ~99% of the per-frame time; the x2 weights are the easiest way to go faster
+- Compact models (e.g. Ani4K v2) are 20× or more faster than RRDBNet x4, so x264 encoding becomes the limit; `torch.compile` brings little there and `--no-compile` avoids its warm-up
 - On the first CUDA run, `torch.compile` needs about a minute before the first frame; for short one-off clips `--no-compile` can be quicker
 - Sources already at 1080p or higher are better served by `--only-4k`
 
@@ -199,6 +206,8 @@ separate Real-ESRGAN package or `huggingface-hub` pin is required.
 - [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) by Xintao Wang et al.
 - RRDBNet architecture in `rrdbnet.py` adapted from [BasicSR](https://github.com/XPixelGroup/BasicSR) (Apache 2.0) via [ai-forever/Real-ESRGAN](https://github.com/ai-forever/Real-ESRGAN) (BSD 3-Clause); see [licenses/](licenses/)
 - [FSRCNN TensorFlow models](https://github.com/Saafke/FSRCNN_Tensorflow)
+- [Ani4K v2](https://github.com/Sirosky/Upscale-Hub) by Sirosky (weights not included; CC BY-NC 4.0)
+- SRVGGNetCompact architecture in `srvgg.py` adapted from [xinntao/Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) (BSD 3-Clause)
 
 ## 🧑‍💻 Maintainer
 [M-hayatooo](https://github.com/M-hayatooo)
@@ -207,5 +216,6 @@ separate Real-ESRGAN package or `huggingface-hub` pin is required.
 
 ## 📄 License
 MIT License (original copyright by Pratik Patel is retained).  
-See the [LICENSE](LICENSE) file for details. Third-party code in `rrdbnet.py` keeps its
-own licenses, listed in [licenses/](licenses/).
+See the [LICENSE](LICENSE) file for details. Third-party code in `rrdbnet.py` and `srvgg.py`
+keeps its own licenses, listed in [licenses/](licenses/). Model weights are not included and
+keep their own licenses.
