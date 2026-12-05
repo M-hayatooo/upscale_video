@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import queue
 import shutil
 import sys
@@ -180,6 +181,10 @@ class RealESRGANUpscaler(Upscaler):
             if compile_model:
                 # The model is the whole per-frame cost (~99%); compiling it fuses the
                 # memory-bound activations and concatenations around each convolution.
+                # Keep Triton's FMA fusion on (its pre-3.10 default, which the speedups
+                # were measured with) and silence its "default will change" warning.
+                # A value already set in the environment is left alone.
+                os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
                 self.model = torch.compile(self.eager_model, mode=self.COMPILE_MODE, dynamic=False)
                 self.compiled = True
 
