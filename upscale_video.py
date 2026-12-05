@@ -132,11 +132,11 @@ class Upscaler:
 
 
 class RealESRGANUpscaler(Upscaler):
-    """Real-ESRGAN (RRDBNet from github.com/ai-forever/Real-ESRGAN), run entirely on the GPU.
+    """Real-ESRGAN (RRDBNet, see rrdbnet.py), run entirely on the GPU.
 
-    The ai-forever predict() helper splits each frame into small overlapping
-    patches with numpy, copies a float32 4x image back to the CPU and goes
-    through PIL. Here the frame is uploaded once as uint8, inferred in half
+    Unlike the patch-based predict() helper of ai-forever/Real-ESRGAN (numpy
+    patches, a float32 4x image copied back to the CPU, PIL conversions), the
+    frame is uploaded once as uint8, inferred in half
     precision (whole frame, or large tiles if memory runs out), resized and
     padded to the output size on the GPU, and only the final uint8 frame is
     copied back.
@@ -157,14 +157,7 @@ class RealESRGANUpscaler(Upscaler):
         import torch
         import torch.nn.functional as F
 
-        try:
-            from RealESRGAN.rrdbnet_arch import RRDBNet
-        except ImportError as exc:
-            raise SystemExit(
-                f"Real-ESRGAN could not be imported ({exc}).\n"
-                "Install it with:\n"
-                "  pip install git+https://github.com/ai-forever/Real-ESRGAN.git 'huggingface-hub<0.26'"
-            ) from exc
+        from rrdbnet import RRDBNet
 
         self.torch, self.F = torch, F
         self.device = torch.device(device)

@@ -2,7 +2,6 @@
 numpy
 ffmpeg-python
 tqdm
-Pillow
 # opencv-*contrib* is required: cv2.dnn_superres (FSRCNN CPU fallback) is not in
 # plain opencv-python. Do not install both; the plain one can shadow contrib.
 # OpenCV 5.1 removed TensorFlow .pb support from dnn_superres.
@@ -11,9 +10,7 @@ opencv-contrib-python<5.1
 # --- AI upscaling with Real-ESRGAN (GPU: CUDA or Apple MPS) --------------------
 # CPU-only users may skip everything below this line; the script falls back to
 # FSRCNN automatically when PyTorch is not installed.
+# The RRDBNet model definition ships with this repository (rrdbnet.py), so no
+# separate Real-ESRGAN package is needed. Install a CUDA build of torch that
+# matches your driver (https://pytorch.org/get-started/locally/).
 torch>=2.0
-torchvision>=0.15
-git+https://github.com/ai-forever/Real-ESRGAN.git
-# ai-forever/Real-ESRGAN imports huggingface_hub.cached_download, which was
-# removed in huggingface-hub 0.26. Keep the older API available.
-huggingface-hub<0.26

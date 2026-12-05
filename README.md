@@ -166,10 +166,12 @@ Run `python upscale_video.py --help` for all options.
 ---
 
 ## 📚 Python Dependencies
-- `numpy`, `ffmpeg-python`, `tqdm`, `Pillow`
+- `numpy`, `ffmpeg-python`, `tqdm`
 - `opencv-contrib-python<5.1` (the *contrib* build is required for FSRCNN; OpenCV 5.1 dropped TensorFlow `.pb` support; do not install plain `opencv-python` alongside it)
-- `torch`, `torchvision` (GPU path only)
-- [`ai-forever/Real-ESRGAN`](https://github.com/ai-forever/Real-ESRGAN) with `huggingface-hub<0.26` (GPU path only; used for the RRDBNet model definition)
+- `torch` (GPU path only)
+
+The Real-ESRGAN network (RRDBNet) is defined in [`rrdbnet.py`](rrdbnet.py), so no
+separate Real-ESRGAN package or `huggingface-hub` pin is required.
 
 ---
 
@@ -190,7 +192,8 @@ Run `python upscale_video.py --help` for all options.
 
 ## 🙏 Credits
 - Original project: [pratik227/upscale_video_4k](https://github.com/pratik227/upscale_video_4k) by Pratik Patel
-- [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) by Xintao Wang et al. and the [ai-forever](https://github.com/ai-forever/Real-ESRGAN) PyTorch wrapper
+- [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) by Xintao Wang et al.
+- RRDBNet architecture in `rrdbnet.py` adapted from [BasicSR](https://github.com/XPixelGroup/BasicSR) (Apache 2.0) via [ai-forever/Real-ESRGAN](https://github.com/ai-forever/Real-ESRGAN) (BSD 3-Clause); see [licenses/](licenses/)
 - [FSRCNN TensorFlow models](https://github.com/Saafke/FSRCNN_Tensorflow)
 
 ## 🧑‍💻 Maintainer
@@ -200,4 +203,5 @@ Run `python upscale_video.py --help` for all options.
 
 ## 📄 License
 MIT License (original copyright by Pratik Patel is retained).  
-See the [LICENSE](LICENSE) file for details.
+See the [LICENSE](LICENSE) file for details. Third-party code in `rrdbnet.py` keeps its
+own licenses, listed in [licenses/](licenses/).
