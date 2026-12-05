@@ -21,6 +21,7 @@ import sys
 import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import dataclass
 from fractions import Fraction
 from functools import lru_cache
@@ -127,8 +128,11 @@ def _stderr(exc: ffmpeg.Error) -> str:
 class Upscaler:
     name = "none"
 
-    def process(self, frame_bgr: np.ndarray, size: tuple[int, int], sar: Fraction) -> np.ndarray:
-        """Super-resolve one BGR frame and fit it into `size` (see fit_frame)."""
+    def process(
+        self, frame_bgr: np.ndarray, sizes: tuple[tuple[int, int], ...], sar: Fraction
+    ) -> list[np.ndarray]:
+        """Super-resolve one BGR frame once and fit the result into each of `sizes`
+        (see fit_frame), returning one BGR frame per size."""
         raise NotImplementedError
 
 
@@ -192,28 +196,35 @@ class RealESRGANUpscaler(Upscaler):
         compiled = ", compiled" if self.compiled else ""
         self.name = f"Real-ESRGAN x{self.scale} on {device} {precision}{compiled} ({weights.name})"
 
-    def process(self, frame_bgr: np.ndarray, size: tuple[int, int], sar: Fraction) -> np.ndarray:
-        torch, F = self.torch, self.F
+    def process(
+        self, frame_bgr: np.ndarray, sizes: tuple[tuple[int, int], ...], sar: Fraction
+    ) -> list[np.ndarray]:
+        torch = self.torch
         with torch.inference_mode():
             x = torch.from_numpy(frame_bgr).to(self.device)  # H,W,3 uint8
             x = x.permute(2, 0, 1).flip(0).unsqueeze(0)  # 1,3,H,W RGB
             x = x.to(self.dtype).div_(255).contiguous(memory_format=torch.channels_last)
 
             sr = self._infer(x)
+            outs = [self._fit(sr, size, sar) for size in sizes]  # queued on the GPU
+            return [out.cpu().numpy() for out in outs]
 
-            h, w = sr.shape[-2:]
-            new_w, new_h, (top, bottom, left, right) = fit_geometry(w, h, size, sar)
-            if (new_w, new_h) != (w, h):
-                # antialias=True makes downscaling behave like an area filter. fp16 is
-                # ample here: the result is quantized to 8 bits right after.
-                sr = F.interpolate(sr, size=(new_h, new_w), mode="bicubic",
-                                   align_corners=False, antialias=True)
-            if top or bottom or left or right:
-                sr = F.pad(sr, (left, right, top, bottom), value=0.0)
+    def _fit(self, sr, size: tuple[int, int], sar: Fraction):
+        """Resize and pad the model output to `size` on the GPU; returns H,W,3 BGR uint8."""
+        F = self.F
+        h, w = sr.shape[-2:]
+        new_w, new_h, (top, bottom, left, right) = fit_geometry(w, h, size, sar)
+        if (new_w, new_h) != (w, h):
+            # antialias=True makes downscaling behave like an area filter. fp16 is
+            # ample here: the result is quantized to 8 bits right after.
+            sr = F.interpolate(sr, size=(new_h, new_w), mode="bicubic",
+                               align_corners=False, antialias=True)
+        if top or bottom or left or right:
+            sr = F.pad(sr, (left, right, top, bottom), value=0.0)
 
-            out = sr.clamp_(0, 1).mul_(255).round_().to(torch.uint8)
-            out = out[0].flip(0).permute(1, 2, 0).contiguous()  # H,W,3 BGR
-            return out.cpu().numpy()
+        # Not in place: `sr` may still be the model output shared by other sizes.
+        out = sr.clamp(0, 1).mul_(255).round_().to(self.torch.uint8)
+        return out[0].flip(0).permute(1, 2, 0).contiguous()
 
     def _infer(self, x):
         # x2 models pixel-unshuffle their input, so it needs even dimensions.
@@ -297,8 +308,11 @@ class FSRCNNUpscaler(Upscaler):
         self.sr.setModel("fsrcnn", FSRCNN_SCALE)
         self.name = f"OpenCV FSRCNN x{FSRCNN_SCALE} on cpu ({model_path.name})"
 
-    def process(self, frame_bgr: np.ndarray, size: tuple[int, int], sar: Fraction) -> np.ndarray:
-        return fit_frame(self.sr.upsample(frame_bgr), size, sar)
+    def process(
+        self, frame_bgr: np.ndarray, sizes: tuple[tuple[int, int], ...], sar: Fraction
+    ) -> list[np.ndarray]:
+        sr = self.sr.upsample(frame_bgr)
+        return [fit_frame(sr, size, sar) for size in sizes]
 
 
 def select_device(requested: str) -> str:
@@ -442,21 +456,25 @@ def _lanczos_filter(size: tuple[int, int]) -> str:
 
 
 def _open_encoder(
-    dst: Path, src: Path, info: VideoInfo, crf: int, preset: str, dst_4k: Path | None
+    src: Path, info: VideoInfo, crf: int, preset: str, size: tuple[int, int],
+    outputs: list[tuple[Path, tuple[int, int] | None]],
 ):
-    """Read one BGR stream and encode both resolutions from it."""
-    width, height = HD_SIZE
+    """Read one BGR stream of `size` from stdin and encode it to every (dst, scale_to)
+    output; outputs with `scale_to` are Lanczos-resized to that size first."""
+    width, height = size
     video = ffmpeg.input(
         "pipe:", format="rawvideo", pix_fmt="bgr24", s=f"{width}x{height}", r=info.fps_str
     ).video
     audio = ffmpeg.input(str(src)).audio if info.has_audio else None
-    outputs = [_h264_output(video, audio, dst, crf, preset, r=info.fps_str)]
-    if dst_4k is not None:
-        outputs.append(
-            _h264_output(video, audio, dst_4k, crf, preset, r=info.fps_str, vf=_lanczos_filter(UHD_SIZE))
+    streams = [
+        _h264_output(
+            video, audio, dst, crf, preset, r=info.fps_str,
+            **({"vf": _lanczos_filter(scale_to)} if scale_to else {}),
         )
+        for dst, scale_to in outputs
+    ]
     return (
-        ffmpeg.merge_outputs(*outputs)
+        ffmpeg.merge_outputs(*streams)
         .overwrite_output()
         .global_args(*FFMPEG_QUIET, "-nostdin")
         .run_async(pipe_stdin=True)
@@ -468,20 +486,39 @@ QUEUE_DEPTH = 8  # frames buffered between the decode, upscale and encode stages
 
 def upscale_video(
     src: Path, dst: Path, info: VideoInfo, upscaler: Upscaler, crf: int, preset: str,
-    dst_4k: Path | None = None,
+    dst_4k: Path | None = None, direct_4k: bool = False,
 ) -> int:
-    """Upscale to 1080p and optionally to 4K, with pipe I/O in background threads."""
+    """Upscale to 1080p and optionally to 4K, with pipe I/O in background threads.
+
+    By default the 4K file is a Lanczos upscale of the 1080p frames, encoded by the
+    same FFmpeg process. With `direct_4k`, the AI output is resized straight to 4K
+    on the GPU and sent to a second encoder, keeping the detail the model produced
+    above 1080p.
+    """
+    if dst_4k is not None and direct_4k:
+        sizes = (HD_SIZE, UHD_SIZE)
+        encoder_specs = [(HD_SIZE, [(dst, None)]), (UHD_SIZE, [(dst_4k, None)])]
+    else:
+        sizes = (HD_SIZE,)
+        outputs = [(dst, None)] + ([(dst_4k, UHD_SIZE)] if dst_4k is not None else [])
+        encoder_specs = [(HD_SIZE, outputs)]
+
     try:
-        with _open_decoder(src, info) as decoder:
-            with _open_encoder(dst, src, info, crf, preset, dst_4k) as encoder:
-                written = _process_frames(decoder, encoder, info, upscaler)
+        with ExitStack() as stack:
+            decoder = stack.enter_context(_open_decoder(src, info))
+            encoders = [
+                stack.enter_context(_open_encoder(src, info, crf, preset, size, outputs))
+                for size, outputs in encoder_specs
+            ]
+            written = _process_frames(decoder, encoders, info, upscaler, sizes)
     except BrokenPipeError as exc:
         raise SystemExit("FFmpeg encoder exited early; see its error output above.") from exc
 
     if decoder.returncode != 0:
         raise SystemExit(f"FFmpeg decoder failed (exit code {decoder.returncode}).")
-    if encoder.returncode != 0:
-        raise SystemExit(f"FFmpeg encoder failed (exit code {encoder.returncode}).")
+    for encoder in encoders:
+        if encoder.returncode != 0:
+            raise SystemExit(f"FFmpeg encoder failed (exit code {encoder.returncode}).")
     if written == 0:
         raise SystemExit("No frames were decoded from the input.")
     if info.frame_count and abs(written - info.frame_count) > 2:
@@ -489,11 +526,14 @@ def upscale_video(
     return written
 
 
-def _process_frames(decoder, encoder, info: VideoInfo, upscaler: Upscaler) -> int:
+def _process_frames(
+    decoder, encoders: list, info: VideoInfo, upscaler: Upscaler, sizes: tuple[tuple[int, int], ...]
+) -> int:
+    """Decode -> upscale -> encode. encoders[i] receives the frames fitted to sizes[i]."""
     shape = (info.height, info.width, 3)
     stop = threading.Event()
     in_q: queue.Queue[np.ndarray | None] = queue.Queue(QUEUE_DEPTH)
-    out_q: queue.Queue[np.ndarray | None] = queue.Queue(QUEUE_DEPTH)
+    out_qs: list[queue.Queue[np.ndarray | None]] = [queue.Queue(QUEUE_DEPTH) for _ in encoders]
 
     def put(q: queue.Queue[np.ndarray | None], item: np.ndarray | None) -> bool:
         while not stop.is_set():
@@ -526,38 +566,43 @@ def _process_frames(decoder, encoder, info: VideoInfo, upscaler: Upscaler) -> in
                     raise SystemExit("FFmpeg decoder returned an incomplete frame.")
                 put(in_q, frame)
 
-    def write_frames() -> None:
+    def write_frames(encoder, out_q: queue.Queue[np.ndarray | None]) -> None:
         with encoder.stdin as pipe:
             while (frame := get(out_q)) is not None:
                 pipe.write(frame)
 
     def abort() -> None:
         stop.set()
-        decoder.kill()
-        encoder.kill()
+        for proc in (decoder, *encoders):
+            proc.kill()
 
-    def worker(task: Callable[[], None]) -> None:
+    def worker(task: Callable[..., None], *args) -> None:
         try:
-            task()
+            task(*args)
         except BaseException:
             abort()
             raise
 
     written = 0
-    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="ffmpeg") as workers:
+    with ThreadPoolExecutor(max_workers=1 + len(encoders), thread_name_prefix="ffmpeg") as workers:
         try:
             reader = workers.submit(worker, read_frames)
-            writer = workers.submit(worker, write_frames)
+            writers = [
+                workers.submit(worker, write_frames, encoder, out_q)
+                for encoder, out_q in zip(encoders, out_qs)
+            ]
             with tqdm(total=info.frame_count or None, desc=upscaler.name, unit="frame") as bar:
                 while (frame := get(in_q)) is not None:
-                    out = upscaler.process(frame, HD_SIZE, info.sar)
-                    if not put(out_q, out):
+                    outs = upscaler.process(frame, sizes, info.sar)
+                    if not all(put(out_q, out) for out_q, out in zip(out_qs, outs)):
                         break
                     written += 1
                     bar.update(1)
-            put(out_q, None)
+            for out_q in out_qs:
+                put(out_q, None)
             reader.result()
-            writer.result()
+            for writer in writers:
+                writer.result()
         except BaseException:
             abort()
             raise
@@ -597,6 +642,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--no-4k", action="store_true", help="skip the 4K delivery file")
     parser.add_argument(
+        "--direct-4k", action="store_true",
+        help="build the 4K file straight from the AI output instead of Lanczos-upscaling the 1080p "
+             "frames (sharper with x4 weights; AI artifacts are more visible too)",
+    )
+    parser.add_argument(
         "--only-4k", action="store_true",
         help="skip AI upscaling and only Lanczos-scale INPUT (e.g. an existing 1080p master) to 4K",
     )
@@ -624,6 +674,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--no-4k and --only-4k are mutually exclusive")
     if args.no_4k and args.output_4k:
         parser.error("--output-4k has no effect together with --no-4k")
+    if args.direct_4k and (args.no_4k or args.only_4k):
+        parser.error("--direct-4k needs the AI pass and a 4K output; drop --no-4k / --only-4k")
     if args.only_4k and args.output_4k:
         parser.error("with --only-4k use -o/--output for the 4K path")
     return args
@@ -679,9 +731,12 @@ def main(argv: list[str] | None = None) -> int:
     if not args.no_4k:
         out_4k = args.output_4k or src.with_name(f"{src.stem}_4k.mp4")
         out_4k.parent.mkdir(parents=True, exist_ok=True)
-        log.info("Encoding the 4K delivery file (Lanczos) in the same pass: %s", out_4k)
+        source = "straight from the AI output" if args.direct_4k else "by Lanczos from the 1080p frames"
+        log.info("Encoding the 4K delivery file %s in the same pass: %s", source, out_4k)
 
-    written = upscale_video(src, out_1080p, info, upscaler, args.crf, args.preset, dst_4k=out_4k)
+    written = upscale_video(
+        src, out_1080p, info, upscaler, args.crf, args.preset, dst_4k=out_4k, direct_4k=args.direct_4k
+    )
     log.info("1080p master complete (%d frames): %s", written, out_1080p)
     if out_4k:
         log.info("4K delivery complete: %s", out_4k)

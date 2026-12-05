@@ -131,6 +131,9 @@ python upscale_video.py my_video.mp4 -o master_1080p.mp4 --output-4k delivery_4k
 # 1080p only
 python upscale_video.py my_video.mp4 --no-4k
 
+# Build the 4K file straight from the AI output (sharper with x4 weights)
+python upscale_video.py my_video.mp4 --direct-4k
+
 # Faster x2 model (about 1/4 of the x4 compute; enough for 720p+ sources)
 python upscale_video.py my_video.mp4 --weights weights/RealESRGAN_x2plus.pth
 
@@ -148,6 +151,7 @@ Run `python upscale_video.py --help` for all options.
 | `-o, --output` | `<input>_1080p.mp4` | 1080p output path (4K path when using `--only-4k`) |
 | `--output-4k` | `<input>_4k.mp4` | 4K output path |
 | `--no-4k` | off | Skip the 4K delivery file |
+| `--direct-4k` | off | Resize the AI output straight to 4K on the GPU instead of Lanczos-upscaling the 1080p frames (keeps more detail with x4 weights; AI artifacts are more visible too) |
 | `--only-4k` | off | Skip AI upscaling; Lanczos-scale the input to 4K |
 | `--device` | `auto` | `auto`, `cuda`, `mps` (Real-ESRGAN) or `cpu` (FSRCNN) |
 | `--weights` | auto-detect | Real-ESRGAN `.pth` file (x2 / x4 / x8 detected from the weights) |
@@ -160,7 +164,7 @@ Run `python upscale_video.py --help` for all options.
 
 ### Output
 - AI-enhanced 1080p master (H.264, `yuv420p`, original audio copied)
-- 4K delivery file (Lanczos upscale of the 1080p frames, encoded in the same pass)
+- 4K delivery file, encoded in the same pass: a Lanczos upscale of the 1080p frames by default, or the AI output resized straight to 4K with `--direct-4k`
 - Exact source frame rate and frame count preserved
 
 ---
