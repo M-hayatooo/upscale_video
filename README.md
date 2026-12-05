@@ -1,26 +1,39 @@
-# 🎥 AI Video Enhancer & Upscaler
+# 🎥 AI Video Upscaler (1080p / 4K)
 
 A **local-first, privacy-friendly AI video upscaling tool** built in Python.  
 Upscale videos to **1080p and 4K** using **Real-ESRGAN (AI)** with automatic fallback to **FSRCNN (CPU)**.
 
 No cloud. No uploads. Fully offline.
 
+This repository is a performance-focused fork of
+[pratik227/upscale_video_4k](https://github.com/pratik227/upscale_video_4k).
+
 ---
 
 ## ✨ Features
 
 ### AI Upscaling
-- Real-ESRGAN for high-quality AI enhancement  
-- NVIDIA CUDA support  
-- Apple Silicon (MPS) support  
+- Real-ESRGAN (RRDBNet) for high-quality AI enhancement  
+- NVIDIA CUDA and Apple Silicon (MPS) support  
+- x2, x4 and x8 Real-ESRGAN weights are detected automatically  
+
+### Fast GPU Pipeline
+- The whole frame is inferred at once in **fp16** on the GPU (falls back to tiles if GPU memory runs out)  
+- Resizing and padding to 1080p also run on the GPU; only the final 8-bit frame is copied back  
+- **`torch.compile`** on CUDA for roughly 1.4× faster inference (first run compiles for about a minute, later runs reuse the cache)  
+- Decoding, upscaling and encoding run in parallel threads, so the GPU never waits on I/O  
+- The 1080p and 4K files are encoded **in a single pass** from the same frames  
+
+In a side-by-side test on the same machine (RTX 3090, 1290×720 source), this fork processes
+frames about **2.7× faster** than the upstream version (≈4.4 s → ≈1.6 s per frame).
 
 ### Smart Fallback
 - Automatically switches to OpenCV **FSRCNN** when no GPU (or no PyTorch) is available  
 - Works on CPU-only systems without configuration  
 
 ### 1080p → 4K Pipeline
-- AI upscale to 1080p  
-- High-quality **Lanczos interpolation** for 4K delivery  
+- AI upscale to a 1080p master  
+- **Lanczos** upscale to 4K, done from the uncompressed 1080p frames in the same pass  
 
 ### Aspect Ratio Handling
 - Automatic **4:3 → 16:9** pillarboxing (and letterboxing for wider sources)  
@@ -32,36 +45,30 @@ No cloud. No uploads. Fully offline.
 - Frames are decoded and encoded through FFmpeg, so frame rate and A/V sync are preserved exactly  
 
 ### Local & Offline
-- No uploads  
-- No server-side processing  
-- No data leaves your machine  
+- No uploads, no server-side processing; no data leaves your machine  
 
 ---
 
 ## 🖥 Platform & Hardware Support
 
 ### Operating Systems
-- macOS (Intel & Apple Silicon)  
-- Linux  
-- Windows  
+- Linux (tested), macOS, Windows  
 
 ### Acceleration Backends
 
-| Hardware | Backend | Status |
+| Hardware | Backend | Model |
 |--------|--------|--------|
-| NVIDIA GPU | CUDA | Real-ESRGAN |
-| Apple Silicon (M1–M3) | MPS | Real-ESRGAN |
-| CPU-only | OpenCV FSRCNN | Fallback |
+| NVIDIA GPU | CUDA (fp16 + `torch.compile`) | Real-ESRGAN |
+| Apple Silicon | MPS (fp16) | Real-ESRGAN |
+| CPU-only | OpenCV | FSRCNN (fallback) |
 
 ---
 
 ## 🚀 Getting Started
 
 ### Prerequisites
-- **Python 3.9+**  
+- **Python 3.9+** (developed with Python 3.13 and PyTorch 2.x)  
 - **FFmpeg** (must be available in PATH)  
-
----
 
 ### Install FFmpeg
 
@@ -84,8 +91,8 @@ Ensure `ffmpeg` is added to PATH.
 ## 📦 Installation
 1. **Clone the repository**
    ```bash
-   git clone https://github.com/pratik227/video-enhance.git
-   cd video-enhance
+   git clone https://github.com/M-hayatooo/upscale_video.git
+   cd upscale_video
    ```
 
 2. **Install dependencies**
@@ -93,15 +100,17 @@ Ensure `ffmpeg` is added to PATH.
    pip install -r requirements.txt
    ```
 
+   Install a PyTorch build that matches your CUDA version (see [pytorch.org](https://pytorch.org/get-started/locally/)).
    CPU-only machines can skip the PyTorch lines in `requirements.txt`; the script
    falls back to FSRCNN automatically when PyTorch is not installed.
 
 3. **Download model weights**
 
    **AI Upscaling (GPU, recommended)**  
-   Place either file in the project root (or in `weights/`), or point to it with `--weights`:
-   - [`RealESRGAN_x4plus.pth`](https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth) (official)
-   - `RealESRGAN_x4.pth` (ai-forever re-upload)
+   Place the file in the project root (or in `weights/`), or point to it with `--weights`:
+   - [`RealESRGAN_x4plus.pth`](https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth) (official, found automatically)
+   - `RealESRGAN_x4.pth` (ai-forever re-upload, found automatically)
+   - [`RealESRGAN_x2plus.pth`](https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.1/RealESRGAN_x2plus.pth) (faster; pass it with `--weights`)
 
    **CPU Fallback**  
    ```bash
@@ -122,6 +131,9 @@ python upscale_video.py my_video.mp4 -o master_1080p.mp4 --output-4k delivery_4k
 # 1080p only
 python upscale_video.py my_video.mp4 --no-4k
 
+# Faster x2 model (about 1/4 of the x4 compute; enough for 720p+ sources)
+python upscale_video.py my_video.mp4 --weights weights/RealESRGAN_x2plus.pth
+
 # Only the Lanczos 4K step, from an existing 1080p file
 python upscale_video.py master_1080p.mp4 --only-4k -o delivery_4k.mp4
 
@@ -138,64 +150,54 @@ Run `python upscale_video.py --help` for all options.
 | `--no-4k` | off | Skip the 4K delivery file |
 | `--only-4k` | off | Skip AI upscaling; Lanczos-scale the input to 4K |
 | `--device` | `auto` | `auto`, `cuda`, `mps` (Real-ESRGAN) or `cpu` (FSRCNN) |
-| `--weights` | auto-detect | Real-ESRGAN `.pth` file |
+| `--weights` | auto-detect | Real-ESRGAN `.pth` file (x2 / x4 / x8 detected from the weights) |
 | `--fsrcnn-model` | `models/FSRCNN_x3.pb` | FSRCNN model for the CPU path |
+| `--tile` | `0` | Tile size in source pixels; `0` = whole frame (auto-falls back to 512px tiles on GPU out-of-memory) |
+| `--fp32` | off | Run Real-ESRGAN in fp32 instead of fp16 (slower) |
+| `--no-compile` | off | Skip `torch.compile` on CUDA (no compile wait, but about 1.4× slower per frame) |
 | `--crf` | `18` | x264 quality (lower = better, larger file) |
 | `--preset` | `medium` | x264 speed preset |
 
 ### Output
 - AI-enhanced 1080p master (H.264, `yuv420p`, original audio copied)
-- 4K delivery file (Lanczos upscale of the master)
+- 4K delivery file (Lanczos upscale of the 1080p frames, encoded in the same pass)
 - Exact source frame rate and frame count preserved
 
 ---
 
 ## 📚 Python Dependencies
 - `numpy`, `ffmpeg-python`, `tqdm`, `Pillow`
-- `opencv-contrib-python` (the *contrib* build is required for FSRCNN; do not install plain `opencv-python` alongside it)
+- `opencv-contrib-python<5.1` (the *contrib* build is required for FSRCNN; OpenCV 5.1 dropped TensorFlow `.pb` support; do not install plain `opencv-python` alongside it)
 - `torch`, `torchvision` (GPU path only)
-- [`ai-forever/Real-ESRGAN`](https://github.com/ai-forever/Real-ESRGAN) with `huggingface-hub<0.26` (GPU path only)
+- [`ai-forever/Real-ESRGAN`](https://github.com/ai-forever/Real-ESRGAN) with `huggingface-hub<0.26` (GPU path only; used for the RRDBNet model definition)
 
 ---
 
 ## ⚙️ Processing Notes
 - GPU acceleration is auto-detected at runtime (`--device` overrides it)
 - FSRCNN fallback is used automatically if no GPU or no PyTorch is available
+- The model accounts for ~99% of the per-frame time; the x2 weights are the easiest way to go faster
+- On the first CUDA run, `torch.compile` needs about a minute before the first frame; for short one-off clips `--no-compile` can be quicker
 - Sources already at 1080p or higher are better served by `--only-4k`
-- Optimized for long-form and archival video processing
 
 ### Suitable for
-- Old SD footage
+- Old SD / 720p footage
 - Personal media restoration
 - Content remastering
 - Offline processing pipelines
 
 ---
 
-## 💖 Support & Sponsorship
-If this project helps you, consider supporting its development.
-
-💝 **GitHub Sponsors**  
-[https://github.com/sponsors/pratik227](https://github.com/sponsors/pratik227)
-
-☕ **Buy Me a Coffee**  
-[https://buymeacoffee.com/pratik227](https://buymeacoffee.com/pratik227)
-
-⭐ **Free Support**  
-- Star the repository
-- Share on X / Reddit / Hacker News
-- Recommend it to others
-
----
+## 🙏 Credits
+- Original project: [pratik227/upscale_video_4k](https://github.com/pratik227/upscale_video_4k) by Pratik Patel
+- [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) by Xintao Wang et al. and the [ai-forever](https://github.com/ai-forever/Real-ESRGAN) PyTorch wrapper
+- [FSRCNN TensorFlow models](https://github.com/Saafke/FSRCNN_Tensorflow)
 
 ## 🧑‍💻 Maintainer
-**Pratik Patel**  
-Independent builder focused on local-first, privacy-respecting tools
-
-GitHub: [https://github.com/pratik227](https://github.com/pratik227)
+[M-hayatooo](https://github.com/M-hayatooo)
 
 ---
 
 ## 📄 License
-MIT License  
+MIT License (original copyright by Pratik Patel is retained).  
 See the [LICENSE](LICENSE) file for details.
