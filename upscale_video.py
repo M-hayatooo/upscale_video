@@ -14,10 +14,15 @@ from __future__ import annotations
 
 import argparse
 import logging
+import queue
 import shutil
 import sys
+import threading
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from fractions import Fraction
+from functools import lru_cache
 from pathlib import Path
 
 import cv2
@@ -30,7 +35,6 @@ log = logging.getLogger("upscale")
 HD_SIZE = (1920, 1080)
 UHD_SIZE = (3840, 2160)
 
-REALESRGAN_SCALE = 4
 REALESRGAN_URL = (
     "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth"
 )
@@ -122,18 +126,39 @@ def _stderr(exc: ffmpeg.Error) -> str:
 class Upscaler:
     name = "none"
 
-    def upscale(self, frame_bgr: np.ndarray) -> np.ndarray:
+    def process(self, frame_bgr: np.ndarray, size: tuple[int, int], sar: Fraction) -> np.ndarray:
+        """Super-resolve one BGR frame and fit it into `size` (see fit_frame)."""
         raise NotImplementedError
 
 
 class RealESRGANUpscaler(Upscaler):
-    """Real-ESRGAN via the ai-forever wrapper (github.com/ai-forever/Real-ESRGAN)."""
+    """Real-ESRGAN (RRDBNet from github.com/ai-forever/Real-ESRGAN), run entirely on the GPU.
 
-    def __init__(self, device: str, weights: Path):
+    The ai-forever predict() helper splits each frame into small overlapping
+    patches with numpy, copies a float32 4x image back to the CPU and goes
+    through PIL. Here the frame is uploaded once as uint8, inferred in half
+    precision (whole frame, or large tiles if memory runs out), resized and
+    padded to the output size on the GPU, and only the final uint8 frame is
+    copied back.
+    """
+
+    # Context around the frame border and between tiles; 10 matches the official
+    # Real-ESRGAN inference defaults (pre_pad / tile_pad). Every extra pixel costs
+    # model time on all four sides.
+    REFLECT_PAD = 10
+    FALLBACK_TILE = 512
+    # Inductor autotunes the convolutions for this frame size. The first run
+    # compiles for about a minute; later runs reuse the on-disk cache (~10 s).
+    COMPILE_MODE = "max-autotune-no-cudagraphs"
+
+    def __init__(
+        self, device: str, weights: Path, tile: int = 0, half: bool = True, compile_model: bool = True
+    ):
         import torch
+        import torch.nn.functional as F
 
         try:
-            from RealESRGAN import RealESRGAN
+            from RealESRGAN.rrdbnet_arch import RRDBNet
         except ImportError as exc:
             raise SystemExit(
                 f"Real-ESRGAN could not be imported ({exc}).\n"
@@ -141,33 +166,141 @@ class RealESRGANUpscaler(Upscaler):
                 "  pip install git+https://github.com/ai-forever/Real-ESRGAN.git 'huggingface-hub<0.26'"
             ) from exc
 
-        self.model = RealESRGAN(torch.device(device), scale=REALESRGAN_SCALE)
-        self.model.load_weights(str(weights), download=False)
-        self.name = f"Real-ESRGAN x{REALESRGAN_SCALE} on {device} ({weights.name})"
+        self.torch, self.F = torch, F
+        self.device = torch.device(device)
+        self.dtype = torch.float16 if half and device in ("cuda", "mps") else torch.float32
+        state = torch.load(str(weights), map_location="cpu")
+        for key in ("params", "params_ema"):  # same lookup order as the wrapper
+            if key in state:
+                state = state[key]
+                break
+        self.scale = _realesrgan_scale(state)
+        # Pixel unshuffle requires even tile dimensions for x2 weights.
+        self.tile = tile + tile % 2 if tile > 0 and self.scale == 2 else tile
+        model = RRDBNet(num_in_ch=3, num_out_ch=3, num_feat=64, num_block=23, num_grow_ch=32, scale=self.scale)
+        model.load_state_dict(state, strict=True)
+        self.eager_model = model.eval().to(self.device, dtype=self.dtype, memory_format=torch.channels_last)
+        self.model = self.eager_model
+        self.compiled = False
+        if device == "cuda":
+            torch.backends.cudnn.benchmark = True  # frame size is fixed, so autotuning pays off
+            if compile_model:
+                # The model is the whole per-frame cost (~99%); compiling it fuses the
+                # memory-bound activations and concatenations around each convolution.
+                self.model = torch.compile(self.eager_model, mode=self.COMPILE_MODE, dynamic=False)
+                self.compiled = True
 
-    def upscale(self, frame_bgr: np.ndarray) -> np.ndarray:
-        rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-        sr = np.asarray(self.model.predict(rgb))  # predict() returns a PIL image
-        return cv2.cvtColor(sr, cv2.COLOR_RGB2BGR)
+        precision = "fp16" if self.dtype == torch.float16 else "fp32"
+        compiled = ", compiled" if self.compiled else ""
+        self.name = f"Real-ESRGAN x{self.scale} on {device} {precision}{compiled} ({weights.name})"
+
+    def process(self, frame_bgr: np.ndarray, size: tuple[int, int], sar: Fraction) -> np.ndarray:
+        torch, F = self.torch, self.F
+        with torch.inference_mode():
+            x = torch.from_numpy(frame_bgr).to(self.device)  # H,W,3 uint8
+            x = x.permute(2, 0, 1).flip(0).unsqueeze(0)  # 1,3,H,W RGB
+            x = x.to(self.dtype).div_(255).contiguous(memory_format=torch.channels_last)
+
+            sr = self._infer(x)
+
+            h, w = sr.shape[-2:]
+            new_w, new_h, (top, bottom, left, right) = fit_geometry(w, h, size, sar)
+            if (new_w, new_h) != (w, h):
+                # antialias=True makes downscaling behave like an area filter. fp16 is
+                # ample here: the result is quantized to 8 bits right after.
+                sr = F.interpolate(sr, size=(new_h, new_w), mode="bicubic",
+                                   align_corners=False, antialias=True)
+            if top or bottom or left or right:
+                sr = F.pad(sr, (left, right, top, bottom), value=0.0)
+
+            out = sr.clamp_(0, 1).mul_(255).round_().to(torch.uint8)
+            out = out[0].flip(0).permute(1, 2, 0).contiguous()  # H,W,3 BGR
+            return out.cpu().numpy()
+
+    def _infer(self, x):
+        # x2 models pixel-unshuffle their input, so it needs even dimensions.
+        h, w = x.shape[-2:]
+        odd_h, odd_w = (h % 2, w % 2) if self.scale == 2 else (0, 0)
+        if odd_h or odd_w:
+            x = self.F.pad(x, (0, odd_w, 0, odd_h), mode="replicate")
+            return self._infer_even(x)[..., : h * self.scale, : w * self.scale]
+        return self._infer_even(x)
+
+    def _infer_even(self, x):
+        if self.tile <= 0:
+            try:
+                return self._run(x)
+            except self.torch.cuda.OutOfMemoryError:
+                self.tile = self.FALLBACK_TILE
+            # The exception traceback can hold GPU tensors until the handler exits.
+            self.torch.cuda.empty_cache()
+            log.warning("Out of GPU memory on a whole frame; switching to %dpx tiles.", self.tile)
+        return self._run_tiled(x)
+
+    def _forward(self, x):
+        if self.compiled:
+            try:
+                return self.model(x)
+            except self.torch.cuda.OutOfMemoryError:
+                raise
+            except Exception as exc:  # compiler/toolchain problems surface on the first call
+                log.warning("torch.compile failed (%s: %s); continuing without it.", type(exc).__name__, exc)
+                self.model, self.compiled = self.eager_model, False
+        return self.model(x)
+
+    def _run(self, x):
+        p, s = self.REFLECT_PAD, self.scale
+        y = self._forward(self.F.pad(x, (p, p, p, p), mode="reflect"))
+        return y[..., p * s:-p * s, p * s:-p * s]
+
+    def _run_tiled(self, x):
+        """Tile-by-tile inference; each tile sees REFLECT_PAD px of context on every side."""
+        p, s, t = self.REFLECT_PAD, self.scale, self.tile
+        _, c, h, w = x.shape
+        xp = self.F.pad(x, (p, p, p, p), mode="reflect")
+        out = x.new_empty((1, c, h * s, w * s))
+        for y0 in range(0, h, t):
+            y1 = min(y0 + t, h)
+            for x0 in range(0, w, t):
+                x1 = min(x0 + t, w)
+                tile = self._forward(xp[..., y0:y1 + 2 * p, x0:x1 + 2 * p])
+                out[..., y0 * s:y1 * s, x0 * s:x1 * s] = \
+                    tile[..., p * s:(p + y1 - y0) * s, p * s:(p + x1 - x0) * s]
+        return out
+
+
+def _realesrgan_scale(state: dict) -> int:
+    """Infer the RRDBNet scale from its weights: x2 models pixel-unshuffle the input
+    into 12 channels, x4/x8 take 3; x8 has an extra upsampling conv."""
+    in_ch = state["conv_first.weight"].shape[1]
+    if in_ch == 12:
+        return 2
+    return 8 if "conv_up3.weight" in state else 4
 
 
 class FSRCNNUpscaler(Upscaler):
     """OpenCV FSRCNN, CPU only. Needs opencv-contrib-python for cv2.dnn_superres."""
 
     def __init__(self, model_path: Path):
+        install_help = (
+            "Reinstall a compatible OpenCV contrib build with:\n"
+            "  pip uninstall -y opencv-python opencv-contrib-python\n"
+            '  pip install "opencv-contrib-python<5.1"'
+        )
         if not hasattr(cv2, "dnn_superres"):
+            raise SystemExit(f"cv2.dnn_superres is missing.\n{install_help}")
+        if model_path.suffix.lower() == ".pb" and not hasattr(cv2.dnn, "readNetFromTensorflow"):
             raise SystemExit(
-                "cv2.dnn_superres is missing. It ships with opencv-contrib-python, and having\n"
-                "opencv-python installed alongside it can shadow it. Fix with:\n"
-                "  pip uninstall -y opencv-python opencv-contrib-python && pip install opencv-contrib-python"
+                f"OpenCV {cv2.__version__} cannot load TensorFlow FSRCNN models such as {model_path}.\n"
+                f"{install_help}"
             )
         self.sr = cv2.dnn_superres.DnnSuperResImpl_create()
         self.sr.readModel(str(model_path))
         self.sr.setModel("fsrcnn", FSRCNN_SCALE)
         self.name = f"OpenCV FSRCNN x{FSRCNN_SCALE} on cpu ({model_path.name})"
 
-    def upscale(self, frame_bgr: np.ndarray) -> np.ndarray:
-        return self.sr.upsample(frame_bgr)
+    def process(self, frame_bgr: np.ndarray, size: tuple[int, int], sar: Fraction) -> np.ndarray:
+        return fit_frame(self.sr.upsample(frame_bgr), size, sar)
 
 
 def select_device(requested: str) -> str:
@@ -219,42 +352,64 @@ def find_fsrcnn_model(path: Path) -> Path:
     )
 
 
-def build_upscaler(device: str, weights: Path | None, fsrcnn_model: Path) -> Upscaler:
+def build_upscaler(
+    device: str, weights: Path | None, fsrcnn_model: Path, tile: int, half: bool, compile_model: bool
+) -> Upscaler:
     if device == "cpu":
         return FSRCNNUpscaler(find_fsrcnn_model(fsrcnn_model))
-    return RealESRGANUpscaler(device, find_weights(weights))
+    return RealESRGANUpscaler(
+        device, find_weights(weights), tile=tile, half=half, compile_model=compile_model
+    )
 
 
 # ===============================
 # Geometry
 # ===============================
-def fit_frame(frame: np.ndarray, size: tuple[int, int], sar: Fraction = Fraction(1)) -> np.ndarray:
-    """Scale to fit inside `size` keeping the display aspect ratio, then pad with black.
+@lru_cache(maxsize=32)
+def fit_geometry(
+    w: int, h: int, size: tuple[int, int], sar: Fraction = Fraction(1)
+) -> tuple[int, int, tuple[int, int, int, int]]:
+    """Resized (width, height) and (top, bottom, left, right) black padding that fit a
+    w x h frame inside `size` while keeping its display aspect ratio.
 
     Handles 4:3 -> 16:9 (pillarbox), wider-than-16:9 (letterbox) and anamorphic
     sources (non-square pixels, e.g. DVD 720x480) without stretching or cropping.
     """
     target_w, target_h = size
-    h, w = frame.shape[:2]
     display_w = w * sar  # width the frame should have with square pixels
 
     scale = min(target_w / display_w, target_h / h)
     new_w = min(target_w, max(1, round(display_w * scale)))
     new_h = min(target_h, max(1, round(h * scale)))
 
-    if (new_w, new_h) != (w, h):
-        interp = cv2.INTER_LANCZOS4 if new_w * new_h > w * h else cv2.INTER_AREA
-        frame = cv2.resize(frame, (new_w, new_h), interpolation=interp)
-
     pad_x, pad_y = target_w - new_w, target_h - new_h
-    if pad_x or pad_y:
-        frame = cv2.copyMakeBorder(
-            frame,
-            pad_y // 2, pad_y - pad_y // 2,
-            pad_x // 2, pad_x - pad_x // 2,
-            cv2.BORDER_CONSTANT, value=(0, 0, 0),
-        )
-    return frame
+    return new_w, new_h, (pad_y // 2, pad_y - pad_y // 2, pad_x // 2, pad_x - pad_x // 2)
+
+
+def fit_frame(frame: np.ndarray, size: tuple[int, int], sar: Fraction = Fraction(1)) -> np.ndarray:
+    """Scale `frame` to fit inside `size` keeping the display aspect ratio, then pad with black."""
+    h, w = frame.shape[:2]
+    new_w, new_h, (top, bottom, left, right) = fit_geometry(w, h, size, sar)
+    padded = top or bottom or left or right
+
+    if (new_w, new_h) == (w, h):
+        if padded:
+            return cv2.copyMakeBorder(frame, top, bottom, left, right, cv2.BORDER_CONSTANT, value=0)
+        return frame
+
+    interp = cv2.INTER_LANCZOS4 if new_w * new_h > w * h else cv2.INTER_AREA
+    if not padded:
+        return cv2.resize(frame, (new_w, new_h), interpolation=interp)
+
+    # Resize into the final image so the resized pixels are written only once.
+    channels = frame.shape[2:] if frame.ndim == 3 and frame.shape[2] > 1 else ()
+    out = np.empty((size[1], size[0], *channels), dtype=frame.dtype)
+    out[:top] = out[top + new_h:] = 0
+    out[top:top + new_h, :left] = out[top:top + new_h, left + new_w:] = 0
+    cv2.resize(
+        frame, (new_w, new_h), dst=out[top:top + new_h, left:left + new_w], interpolation=interp
+    )
+    return out
 
 
 # ===============================
@@ -263,67 +418,67 @@ def fit_frame(frame: np.ndarray, size: tuple[int, int], sar: Fraction = Fraction
 def _open_decoder(src: Path, info: VideoInfo):
     """Decode `src` to raw BGR frames at a constant frame rate on stdout."""
     return (
-        ffmpeg.input(str(src))
+        ffmpeg.input(str(src))["v:0"]
         .output("pipe:", format="rawvideo", pix_fmt="bgr24", r=info.fps_str)
         .global_args(*FFMPEG_QUIET, "-nostdin")
         .run_async(pipe_stdout=True)
     )
 
 
-def _open_encoder(dst: Path, src: Path, info: VideoInfo, size: tuple[int, int], crf: int, preset: str):
-    """Encode raw BGR frames from stdin to H.264, muxing the source's audio untouched."""
-    width, height = size
-    video = ffmpeg.input(
-        "pipe:", format="rawvideo", pix_fmt="bgr24", s=f"{width}x{height}", r=info.fps_str
-    )
-    streams = [video]
+def _h264_output(video, audio, dst: Path, crf: int, preset: str, **video_options):
+    streams = [video, audio] if audio is not None else [video]
     kwargs = {
         "vcodec": "libx264",
         "pix_fmt": "yuv420p",
         "crf": crf,
         "preset": preset,
-        "r": info.fps_str,
         "movflags": "+faststart",
     }
-    if info.has_audio:
-        streams.append(ffmpeg.input(str(src)).audio)
+    if audio is not None:
         kwargs["acodec"] = "copy"
+    return ffmpeg.output(*streams, str(dst), **kwargs, **video_options)
+
+
+def _lanczos_filter(size: tuple[int, int]) -> str:
+    return f"scale={size[0]}:{size[1]}:flags=lanczos"
+
+
+def _open_encoder(
+    dst: Path, src: Path, info: VideoInfo, crf: int, preset: str, dst_4k: Path | None
+):
+    """Read one BGR stream and encode both resolutions from it."""
+    width, height = HD_SIZE
+    video = ffmpeg.input(
+        "pipe:", format="rawvideo", pix_fmt="bgr24", s=f"{width}x{height}", r=info.fps_str
+    ).video
+    audio = ffmpeg.input(str(src)).audio if info.has_audio else None
+    outputs = [_h264_output(video, audio, dst, crf, preset, r=info.fps_str)]
+    if dst_4k is not None:
+        outputs.append(
+            _h264_output(video, audio, dst_4k, crf, preset, r=info.fps_str, vf=_lanczos_filter(UHD_SIZE))
+        )
     return (
-        ffmpeg.output(*streams, str(dst), **kwargs)
+        ffmpeg.merge_outputs(*outputs)
         .overwrite_output()
-        .global_args(*FFMPEG_QUIET)
+        .global_args(*FFMPEG_QUIET, "-nostdin")
         .run_async(pipe_stdin=True)
     )
 
 
-def upscale_video(src: Path, dst: Path, info: VideoInfo, upscaler: Upscaler, crf: int, preset: str) -> int:
-    """Run every frame of `src` through `upscaler`, fit it to 1080p and encode to `dst`."""
-    frame_bytes = info.width * info.height * 3
-    decoder = _open_decoder(src, info)
-    encoder = _open_encoder(dst, src, info, HD_SIZE, crf, preset)
-    written = 0
+QUEUE_DEPTH = 8  # frames buffered between the decode, upscale and encode stages
 
+
+def upscale_video(
+    src: Path, dst: Path, info: VideoInfo, upscaler: Upscaler, crf: int, preset: str,
+    dst_4k: Path | None = None,
+) -> int:
+    """Upscale to 1080p and optionally to 4K, with pipe I/O in background threads."""
     try:
-        with tqdm(total=info.frame_count or None, desc=upscaler.name, unit="frame") as bar:
-            while True:
-                buf = decoder.stdout.read(frame_bytes)
-                if len(buf) < frame_bytes:
-                    break
-                frame = np.frombuffer(buf, np.uint8).reshape(info.height, info.width, 3)
-                out = fit_frame(upscaler.upscale(frame), HD_SIZE, info.sar)
-                encoder.stdin.write(np.asarray(out, dtype=np.uint8).tobytes())
-                written += 1
-                bar.update(1)
+        with _open_decoder(src, info) as decoder:
+            with _open_encoder(dst, src, info, crf, preset, dst_4k) as encoder:
+                written = _process_frames(decoder, encoder, info, upscaler)
     except BrokenPipeError as exc:
         raise SystemExit("FFmpeg encoder exited early; see its error output above.") from exc
-    finally:
-        decoder.stdout.close()
-        try:
-            encoder.stdin.close()
-        except BrokenPipeError:
-            pass
-        decoder.wait()
-        encoder.wait()
 
     if decoder.returncode != 0:
         raise SystemExit(f"FFmpeg decoder failed (exit code {decoder.returncode}).")
@@ -336,25 +491,87 @@ def upscale_video(src: Path, dst: Path, info: VideoInfo, upscaler: Upscaler, crf
     return written
 
 
+def _process_frames(decoder, encoder, info: VideoInfo, upscaler: Upscaler) -> int:
+    shape = (info.height, info.width, 3)
+    stop = threading.Event()
+    in_q: queue.Queue[np.ndarray | None] = queue.Queue(QUEUE_DEPTH)
+    out_q: queue.Queue[np.ndarray | None] = queue.Queue(QUEUE_DEPTH)
+
+    def put(q: queue.Queue[np.ndarray | None], item: np.ndarray | None) -> bool:
+        while not stop.is_set():
+            try:
+                q.put(item, timeout=0.1)
+                return True
+            except queue.Full:
+                pass
+        return False
+
+    def get(q: queue.Queue[np.ndarray | None]) -> np.ndarray | None:
+        while not stop.is_set():
+            try:
+                return q.get(timeout=0.1)
+            except queue.Empty:
+                pass
+        return None
+
+    def read_frames() -> None:
+        with decoder.stdout as pipe:
+            while not stop.is_set():
+                frame = np.empty(shape, dtype=np.uint8)
+                count = pipe.readinto(frame)
+                if stop.is_set():
+                    return
+                if not count:
+                    put(in_q, None)
+                    return
+                if count != frame.nbytes:
+                    raise SystemExit("FFmpeg decoder returned an incomplete frame.")
+                put(in_q, frame)
+
+    def write_frames() -> None:
+        with encoder.stdin as pipe:
+            while (frame := get(out_q)) is not None:
+                pipe.write(frame)
+
+    def abort() -> None:
+        stop.set()
+        decoder.kill()
+        encoder.kill()
+
+    def worker(task: Callable[[], None]) -> None:
+        try:
+            task()
+        except BaseException:
+            abort()
+            raise
+
+    written = 0
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="ffmpeg") as workers:
+        try:
+            reader = workers.submit(worker, read_frames)
+            writer = workers.submit(worker, write_frames)
+            with tqdm(total=info.frame_count or None, desc=upscaler.name, unit="frame") as bar:
+                while (frame := get(in_q)) is not None:
+                    out = upscaler.process(frame, HD_SIZE, info.sar)
+                    if not put(out_q, out):
+                        break
+                    written += 1
+                    bar.update(1)
+            put(out_q, None)
+            reader.result()
+            writer.result()
+        except BaseException:
+            abort()
+            raise
+    return written
+
+
 def lanczos_upscale(src: Path, dst: Path, size: tuple[int, int], crf: int, preset: str) -> None:
     """Re-encode `src` at `size` with a Lanczos resize. Audio is copied as-is."""
-    width, height = size
-    has_audio = probe_video(src).has_audio
     source = ffmpeg.input(str(src))
-    streams = [source.video.filter("scale", width, height, flags="lanczos")]
-    kwargs = {
-        "vcodec": "libx264",
-        "pix_fmt": "yuv420p",
-        "crf": crf,
-        "preset": preset,
-        "movflags": "+faststart",
-    }
-    if has_audio:
-        streams.append(source.audio)
-        kwargs["acodec"] = "copy"
     try:
         (
-            ffmpeg.output(*streams, str(dst), **kwargs)
+            _h264_output(source["v:0"], source["a?"], dst, crf, preset, vf=_lanczos_filter(size))
             .overwrite_output()
             .global_args(*FFMPEG_QUIET, "-stats", "-nostdin")
             .run()
@@ -391,6 +608,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--weights", type=Path, default=None, help="Real-ESRGAN .pth file (default: search project root and weights/)")
     parser.add_argument("--fsrcnn-model", type=Path, default=Path(DEFAULT_FSRCNN), help="FSRCNN .pb file for the CPU path")
+    parser.add_argument(
+        "--tile", type=int, default=0,
+        help="Real-ESRGAN tile size in source pixels; 0 = whole frame (falls back to tiles on GPU out-of-memory)",
+    )
+    parser.add_argument("--fp32", action="store_true", help="run Real-ESRGAN in fp32 instead of fp16 (slower)")
+    parser.add_argument(
+        "--no-compile", action="store_true",
+        help="skip torch.compile on CUDA (about 1.4x slower per frame, but no ~1 min compile on the first run)",
+    )
     parser.add_argument("--crf", type=int, default=18, help="x264 quality; lower is better and larger")
     parser.add_argument("--preset", default="medium", help="x264 speed preset (ultrafast ... veryslow)")
     parser.add_argument("-v", "--verbose", action="store_true", help="debug logging")
@@ -442,18 +668,24 @@ def main(argv: list[str] | None = None) -> int:
         log.warning("Source is already %dp; AI upscaling adds little here. Consider --only-4k.", info.height)
 
     device = select_device(args.device)
-    upscaler = build_upscaler(device, args.weights, args.fsrcnn_model)
+    upscaler = build_upscaler(
+        device, args.weights, args.fsrcnn_model, args.tile, not args.fp32, not args.no_compile
+    )
     log.info("Upscaler: %s", upscaler.name)
+    if getattr(upscaler, "compiled", False):
+        log.info("Compiling the model on the first frame (about 1 min the first time, cached afterwards).")
 
     out_1080p = args.output or src.with_name(f"{src.stem}_1080p.mp4")
     out_1080p.parent.mkdir(parents=True, exist_ok=True)
-    written = upscale_video(src, out_1080p, info, upscaler, args.crf, args.preset)
-    log.info("1080p master complete (%d frames): %s", written, out_1080p)
-
+    out_4k = None
     if not args.no_4k:
         out_4k = args.output_4k or src.with_name(f"{src.stem}_4k.mp4")
-        log.info("Creating 4K delivery file (Lanczos)...")
-        lanczos_upscale(out_1080p, out_4k, UHD_SIZE, args.crf, args.preset)
+        out_4k.parent.mkdir(parents=True, exist_ok=True)
+        log.info("Encoding the 4K delivery file (Lanczos) in the same pass: %s", out_4k)
+
+    written = upscale_video(src, out_1080p, info, upscaler, args.crf, args.preset, dst_4k=out_4k)
+    log.info("1080p master complete (%d frames): %s", written, out_1080p)
+    if out_4k:
         log.info("4K delivery complete: %s", out_4k)
     return 0
 

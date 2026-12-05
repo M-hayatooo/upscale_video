@@ -5,7 +5,8 @@ tqdm
 Pillow
 # opencv-*contrib* is required: cv2.dnn_superres (FSRCNN CPU fallback) is not in
 # plain opencv-python. Do not install both; the plain one can shadow contrib.
-opencv-contrib-python
+# OpenCV 5.1 removed TensorFlow .pb support from dnn_superres.
+opencv-contrib-python<5.1
 
 # --- AI upscaling with Real-ESRGAN (GPU: CUDA or Apple MPS) --------------------
 # CPU-only users may skip everything below this line; the script falls back to
